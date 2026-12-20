@@ -132,7 +132,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     private long streamReadTimeout = Http2Protocol.DEFAULT_STREAM_READ_TIMEOUT;
     private long streamWriteTimeout = Http2Protocol.DEFAULT_STREAM_WRITE_TIMEOUT;
 
-    private final Map<Integer,Stream> streams = new HashMap<>();
+    private final Map<Integer,Stream> streams = new ConcurrentHashMap<>();
     final AtomicInteger activeRemoteStreamCount = new AtomicInteger(0);
     // Start at -1 so the 'add 2' logic in closeIdleStreams() works
     private volatile int maxActiveRemoteStreamId = -1;
@@ -1623,11 +1623,11 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
-    private void closeIdleStreams(int newMaxActiveRemoteStreamId) throws Http2Exception {
-        for (int i = maxActiveRemoteStreamId + 2; i < newMaxActiveRemoteStreamId; i += 2) {
-            Stream stream = getStream(i, false);
-            if (stream != null) {
-                stream.closeIfIdle();
+    private void closeIdleStreams(int newMaxActiveRemoteStreamId) {
+        for (Entry<Integer,Stream> entry : streams.entrySet()) {
+            if (entry.getKey().intValue() > maxActiveRemoteStreamId &&
+                    entry.getKey().intValue() < newMaxActiveRemoteStreamId) {
+                entry.getValue().closeIfIdle();
             }
         }
         maxActiveRemoteStreamId = newMaxActiveRemoteStreamId;
