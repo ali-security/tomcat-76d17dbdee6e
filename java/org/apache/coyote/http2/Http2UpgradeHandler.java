@@ -129,6 +129,8 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     private long readTimeout = Http2Protocol.DEFAULT_READ_TIMEOUT;
     private long keepAliveTimeout = Http2Protocol.DEFAULT_KEEP_ALIVE_TIMEOUT;
     private long writeTimeout = Http2Protocol.DEFAULT_WRITE_TIMEOUT;
+    private long streamReadTimeout = Http2Protocol.DEFAULT_STREAM_READ_TIMEOUT;
+    private long streamWriteTimeout = Http2Protocol.DEFAULT_STREAM_WRITE_TIMEOUT;
 
     private final Map<Integer,Stream> streams = new HashMap<>();
     final AtomicInteger activeRemoteStreamCount = new AtomicInteger(0);
@@ -161,6 +163,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     private int overheadResetFactor = Http2Protocol.DEFAULT_OVERHEAD_RESET_FACTOR;
     private int overheadDataThreshold = Http2Protocol.DEFAULT_OVERHEAD_DATA_THRESHOLD;
     private volatile int lastNonFinalDataPayload = Http2Protocol.DEFAULT_OVERHEAD_DATA_THRESHOLD * 2;
+    private int overheadCountFactor = Http2Protocol.DEFAULT_OVERHEAD_COUNT_FACTOR;
 
 
     public Http2UpgradeHandler(Adapter adapter, Request coyoteRequest) {
@@ -361,9 +364,16 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
                             }
                         }
                     }
-                    // No more frames to read so switch to the keep-alive
-                    // timeout.
-                    socketWrapper.setReadTimeout(getKeepAliveTimeout());
+
+                    if (activeRemoteStreamCount.get() == 0) {
+                        // No streams currently active. Use the keep-alive
+                        // timeout for the connection.
+                        socketWrapper.setReadTimeout(getKeepAliveTimeout());
+                    } else {
+                        // Streams currently active. Individual streams have
+                        // timeouts so keep the connection open.
+                        socketWrapper.setReadTimeout(-1);
+                    }
                 } catch (Http2Exception ce) {
                     // Really ConnectionException
                     if (log.isDebugEnabled()) {
@@ -687,6 +697,9 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             log.debug(sm.getString("upgradeHandler.writeBody", connectionId, stream.getIdentifier(),
                     Integer.toString(len)));
         }
+
+        reduceOverheadCount();
+
         // Need to check this now since sending end of stream will change this.
         boolean writeable = stream.canWrite();
         byte[] header = new byte[9];
@@ -1200,8 +1213,23 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
+    public void setOverheadCountFactor(int overheadCountFactor) {
+        this.overheadCountFactor = overheadCountFactor;
+    }
+
+
+    public int getOverheadCountFactor() {
+        return overheadCountFactor;
+    }
+
+
     private void reduceOverheadCount() {
         overheadCount.decrementAndGet();
+    }
+
+
+    private void increaseOverheadCount() {
+        overheadCount.addAndGet(overheadCountFactor);
     }
 
 
@@ -1244,6 +1272,26 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
     public void setWriteTimeout(long writeTimeout) {
         this.writeTimeout = writeTimeout;
+    }
+
+
+    public long getStreamReadTimeout() {
+        return streamReadTimeout;
+    }
+
+
+    public void setStreamReadTimeout(long streamReadTimeout) {
+        this.streamReadTimeout = streamReadTimeout;
+    }
+
+
+    public long getStreamWriteTimeout() {
+        return streamWriteTimeout;
+    }
+
+
+    public void setStreamWriteTimeout(long streamWriteTimeout) {
+        this.streamWriteTimeout = streamWriteTimeout;
     }
 
 
@@ -1409,6 +1457,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
     @Override
     public ByteBuffer startRequestBodyFrame(int streamId, int payloadSize, boolean endOfStream) throws Http2Exception {
+        reduceOverheadCount();
         // See also https://bz.apache.org/bugzilla/show_bug.cgi?id=63690
         // The buffering behaviour of some clients means that small data frames
         // are much more frequent (roughly 1 in 20) than expected. Use an
@@ -1519,6 +1568,9 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             throw new ConnectionException(sm.getString("upgradeHandler.dependency.invalid",
                     getConnectionId(), Integer.valueOf(streamId)), Http2Error.PROTOCOL_ERROR);
         }
+
+        increaseOverheadCount();
+
         Stream stream = getStream(streamId, false);
         if (stream == null) {
             stream = createRemoteStream(streamId);
@@ -1569,6 +1621,9 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
     @Override
     public void setting(Setting setting, long value) throws ConnectionException {
+
+        increaseOverheadCount();
+
         // Special handling required
         if (setting == Setting.INITIAL_WINDOW_SIZE) {
             long oldValue = remoteSettings.getInitialWindowSize();
@@ -1610,6 +1665,9 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
     @Override
     public void pingReceive(byte[] payload, boolean ack) throws IOException {
+        if (!ack) {
+            increaseOverheadCount();
+        }
         pingManager.receivePing(payload, ack);
     }
 
